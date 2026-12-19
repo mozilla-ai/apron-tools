@@ -184,11 +184,14 @@ class GmailLabel(BaseModel):
 
 
 class ListEmailsResult(ToolResult):
-    """Result of listing Gmail messages."""
+    """A page of Gmail summaries. Partial pages retain the available messages."""
 
     model_config = ConfigDict(extra="ignore")
 
     emails: list[EmailSummary] = []
+    unavailable_count: int = Field(
+        default=0, ge=0, description="Number of messages on this page for which no summary could be retrieved."
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -204,7 +207,11 @@ class ListEmailsResult(ToolResult):
             return f"Error: {self.error}"
         if not self.emails:
             return "No emails found."
-        lines = [f"Found {len(self.emails)} email(s):"]
+        if self.unavailable_count:
+            total = len(self.emails) + self.unavailable_count
+            lines = [f"Partial results. Retrieved {len(self.emails)} of {total} listed emails:"]
+        else:
+            lines = [f"Found {len(self.emails)} email(s):"]
         for e in self.emails:
             lines.append(f"  - [{e.id}] {e.subject} (from: {e.from_address})")
         return "\n".join(lines)

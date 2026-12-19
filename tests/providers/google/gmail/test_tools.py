@@ -9,6 +9,7 @@ from email import policy
 from email.message import EmailMessage
 from pathlib import Path
 
+import httpx
 import pytest
 from pytest_httpx import HTTPXMock
 
@@ -94,7 +95,10 @@ class TestListEmails:
 
         assert isinstance(result, ListEmailsResult)
         assert result.success is True
+        assert result.unavailable_count == 0
+        assert "unavailable_count" not in result.model_dump(exclude_unset=True)
         assert len(result.emails) == 2
+        assert result.emails[0].thread_id == "thread-001"
         assert result.emails[0].subject == "Project Status Update"
         assert result.emails[0].from_address == "alice@example.com"
         assert result.emails[1].subject == "Re: Project Status Update"
@@ -106,7 +110,7 @@ class TestListEmails:
         )
         httpx_mock.add_response(
             url=f"{_GMAIL_BASE}/messages/{_TRICKY_ID_ENC}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date",
-            json=_load_json("get_message_meta_1.json"),
+            json={"id": _TRICKY_ID, "payload": {"headers": []}},
         )
 
         result = await gmail_list_emails(ListEmailsParams(), token=_TOKEN)
@@ -129,6 +133,7 @@ class TestListEmails:
         assert result.success is True
         assert len(result.emails) == 1
         assert result.emails[0].id == "msg-001"
+        assert result.unavailable_count == 2
 
     async def test_empty_results(self, httpx_mock: HTTPXMock) -> None:
         httpx_mock.add_response(
@@ -142,6 +147,90 @@ class TestListEmails:
 
         assert result.success is True
         assert result.emails == []
+        assert result.unavailable_count == 0
+        assert str(result) == "No emails found."
+
+    async def test_all_metadata_requests_failed(self, httpx_mock: HTTPXMock) -> None:
+        httpx_mock.add_response(json={"messages": [{"id": "hidden-1"}, {"id": "hidden-2"}]})
+        httpx_mock.add_response(status_code=429, text="private response")
+        httpx_mock.add_response(status_code=503)
+
+        result = await gmail_list_emails(ListEmailsParams(), token=_TOKEN)
+
+        assert result.success is False
+        assert result.emails == []
+        assert result.unavailable_count == 2
+        assert result.error and "metadata" in result.error
+        assert "No emails found" not in str(result)
+        assert "hidden" not in result.model_dump_json()
+        assert "private response" not in result.model_dump_json()
+
+    @pytest.mark.parametrize("metadata", [{"id": "other"}, {"id": 42}, {}])
+    async def test_summary_requires_the_listed_id(self, httpx_mock: HTTPXMock, metadata: dict) -> None:
+        httpx_mock.add_response(json={"messages": [{"id": "msg-001"}, {"id": "msg-002"}]})
+        httpx_mock.add_response(json=_load_json("get_message_meta_1.json"))
+        httpx_mock.add_response(json={**metadata, "payload": {"headers": [{"name": "Subject", "value": "Wrong mail"}]}})
+
+        result = await gmail_list_emails(ListEmailsParams(), token=_TOKEN)
+
+        assert result.success is True
+        assert result.unavailable_count == 1
+        assert [email.id for email in result.emails] == ["msg-001"]
+        assert "Wrong mail" not in result.model_dump_json()
+
+    async def test_partial_results_preserve_order_and_report_gaps(self, httpx_mock: HTTPXMock) -> None:
+        # The estimate is for the whole query, not this page.
+        ids = ["msg-001", "hidden-1", "hidden-2", "hidden-3", "msg-002"]
+        httpx_mock.add_response(json={"messages": [{"id": i} for i in ids], "resultSizeEstimate": 80})
+        httpx_mock.add_response(json=_load_json("get_message_meta_1.json"))
+        httpx_mock.add_response(status_code=404, text="private response")
+        httpx_mock.add_response(text="<html>private response</html>")
+        httpx_mock.add_exception(httpx.ReadTimeout("private response"))
+        httpx_mock.add_response(json=_load_json("get_message_meta_2.json"))
+
+        result = await gmail_list_emails(ListEmailsParams(), token=_TOKEN)
+
+        assert result.success is True
+        assert result.error is None
+        assert [email.id for email in result.emails] == ["msg-001", "msg-002"]
+        assert result.model_dump()["unavailable_count"] == 3
+        assert "Partial" in str(result)
+        assert "2 of 5" in str(result)
+        assert "Project Status Update" in str(result)
+        serialized = result.model_dump_json()
+        assert "hidden" not in serialized
+        assert "private response" not in serialized
+        assert ListEmailsResult.model_validate_json(serialized) == result
+
+    @pytest.mark.parametrize(
+        "body",
+        ["<html>private response</html>", "[]", '{"messages": {}}', '{"error": {}}', '{"unexpected": 1}'],
+    )
+    async def test_unreadable_listing_returns_failure(self, httpx_mock: HTTPXMock, body: str) -> None:
+        httpx_mock.add_response(text=body)
+
+        result = await gmail_list_emails(ListEmailsParams(), token=_TOKEN)
+
+        assert result.success is False
+        assert result.error and "private response" not in result.error
+        assert result.emails == []
+
+    async def test_listing_transport_error_omits_query(self, httpx_mock: HTTPXMock) -> None:
+        httpx_mock.add_exception(httpx.ReadTimeout("private search query"))
+        result = await gmail_list_emails(ListEmailsParams(query="private search query"), token=_TOKEN)
+
+        assert result.success is False
+        assert result.error and "private search query" not in result.error
+
+    async def test_unusable_stubs_and_malformed_metadata(self, httpx_mock: HTTPXMock) -> None:
+        httpx_mock.add_response(json={"messages": [None, {}, {"id": "hidden"}]})
+        httpx_mock.add_response(json={"id": "hidden", "payload": {"headers": [None]}})
+
+        result = await gmail_list_emails(ListEmailsParams(), token=_TOKEN)
+
+        assert result.success is False
+        assert result.unavailable_count == 3
+        assert len(httpx_mock.get_requests()) == 2
 
     async def test_api_error(self, httpx_mock: HTTPXMock) -> None:
         httpx_mock.add_response(status_code=403, text="Forbidden")
@@ -150,6 +239,7 @@ class TestListEmails:
 
         assert result.success is False
         assert "403" in result.error
+        assert "Forbidden" not in result.error
 
     async def test_has_tool_definition(self) -> None:
         defn = gmail_list_emails._tool_definition
