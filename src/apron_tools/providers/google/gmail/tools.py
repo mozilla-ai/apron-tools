@@ -641,6 +641,47 @@ def _build_raw_message(
     return base64.urlsafe_b64encode(message.as_bytes()).decode("utf-8")
 
 
+async def _fetch_email_summary(
+    client: httpx.AsyncClient, base_url: str, token: str, msg_id: str
+) -> EmailSummary | None:
+    """Fetch one summary without losing the rest of the page if metadata is unavailable."""
+    try:
+        resp = await client.get(
+            f"{base_url}/messages/{quote_path_segment(msg_id)}",
+            headers=_headers(token),
+            params={
+                "format": "metadata",
+                "metadataHeaders": ["From", "To", "Subject", "Date"],
+            },
+        )
+        if not resp.is_success:
+            return None
+        data = resp.json()
+        if not isinstance(data, dict) or "error" in data or data.get("id") != msg_id:
+            return None
+        payload = data.get("payload", {})
+        if not isinstance(payload, dict):
+            return None
+        hdrs = payload.get("headers", [])
+        if not isinstance(hdrs, list) or any(
+            not isinstance(h, dict) or not isinstance(h.get("name"), str) or not isinstance(h.get("value", ""), str)
+            for h in hdrs
+        ):
+            return None
+        return EmailSummary(
+            id=msg_id,
+            threadId=data.get("threadId", ""),
+            subject=_extract_header(hdrs, "Subject"),
+            from_address=_extract_header(hdrs, "From"),
+            to_address=_extract_header(hdrs, "To"),
+            date=_extract_header(hdrs, "Date"),
+            snippet=data.get("snippet", ""),
+        )
+    except (httpx.HTTPError, ValueError):
+        # Transport errors, undecodable JSON and invalid summary fields affect just this message.
+        return None
+
+
 @tool(
     scopes=SCOPES["gmail_list_emails"],
     api_docs="https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/list",
@@ -653,7 +694,11 @@ async def gmail_list_emails(
     token: str,
     base_url: str = _GMAIL_BASE_URL,
 ) -> ListEmailsResult:
-    """List Gmail messages matching a search query."""
+    """List Gmail messages matching a search query.
+
+    Check ``unavailable_count`` before treating a successful page as complete.
+    If none of the listed messages can be summarized, the call fails.
+    """
     query_params: dict[str, str | int] = {"maxResults": params.max_results}
     if params.query:
         query_params["q"] = params.query
@@ -667,49 +712,44 @@ async def gmail_list_emails(
             )
 
             if not resp.is_success:
-                return ListEmailsResult(
-                    success=False,
-                    error=f"Gmail API error {resp.status_code}: {resp.text}",
-                )
+                return ListEmailsResult(success=False, error=f"Gmail API error {resp.status_code}.")
 
-            data = resp.json()
+            try:
+                data = resp.json()
+            except ValueError:
+                return ListEmailsResult(success=False, error="Gmail response was not valid JSON.")
+            if not isinstance(data, dict) or "error" in data:
+                return ListEmailsResult(success=False, error="Gmail response had an unexpected shape.")
+            # Gmail can omit messages on an empty page. An unrelated object is not an empty page.
             messages = data.get("messages", [])
+            if not isinstance(messages, list) or (
+                data and data.keys().isdisjoint(("messages", "nextPageToken", "resultSizeEstimate"))
+            ):
+                return ListEmailsResult(success=False, error="Gmail response had an unexpected shape.")
             if not messages:
                 return ListEmailsResult(success=True, emails=[])
 
-            # Fetch metadata for each message to build summaries.
             emails: list[EmailSummary] = []
             for msg_stub in messages:
-                msg_id = msg_stub.get("id") or ""
-                if not msg_id:
+                msg_id = msg_stub.get("id") if isinstance(msg_stub, dict) else None
+                if not isinstance(msg_id, str) or not msg_id:
                     continue
-                detail_resp = await client.get(
-                    f"{base_url}/messages/{quote_path_segment(msg_id)}",
-                    headers=_headers(token),
-                    params={
-                        "format": "metadata",
-                        "metadataHeaders": ["From", "To", "Subject", "Date"],
-                    },
-                )
-                if not detail_resp.is_success:
-                    continue
-                msg_data = detail_resp.json()
-                hdrs = msg_data.get("payload", {}).get("headers", [])
-                emails.append(
-                    EmailSummary(
-                        id=msg_id,
-                        thread_id=msg_data.get("threadId", ""),  # ty: ignore[unknown-argument]
-                        subject=_extract_header(hdrs, "Subject"),
-                        from_address=_extract_header(hdrs, "From"),
-                        to_address=_extract_header(hdrs, "To"),
-                        date=_extract_header(hdrs, "Date"),
-                        snippet=msg_data.get("snippet", ""),
-                    )
-                )
+                summary = await _fetch_email_summary(client, base_url, token, msg_id)
+                if summary is not None:
+                    emails.append(summary)
 
-            return ListEmailsResult(success=True, emails=emails)
-    except httpx.HTTPError as exc:
-        return ListEmailsResult(success=False, error=str(exc))
+            if len(emails) == len(messages):
+                return ListEmailsResult(success=True, emails=emails)
+            if not emails:
+                return ListEmailsResult(
+                    success=False,
+                    error=f"Could not load metadata for {len(messages)} listed email(s).",
+                    unavailable_count=len(messages),
+                )
+            return ListEmailsResult(success=True, emails=emails, unavailable_count=len(messages) - len(emails))
+    except httpx.HTTPError:
+        # Exception text may contain the search query.
+        return ListEmailsResult(success=False, error="Could not fetch the Gmail message list.")
 
 
 @tool(
